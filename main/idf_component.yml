@@ -16,4 +16,3 @@ dependencies:
   #   public: true
   espressif/esp_lvgl_port: ^2.6.0
   lvgl/lvgl: ~8.4.0
-  espressif/bme280: '*'

@@ -1,22 +1,22 @@
 #include <stdio.h>
 #include <string.h>
-#include <stdint.h>
+#include <time.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "esp_err.h"
+
 #include "driver/i2c_master.h"
-#include "esp_lcd_io_i2c.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
-#include "esp_lcd_panel_ssd1306.h"
-#include "esp_log.h"
-#include "esp_check.h"
-#include "esp_rom_sys.h"
-#include "esp_timer.h"
-#include "lvgl.h"
+#include "esp_lcd_panel_vendor.h"
 #include "esp_lvgl_port.h"
-#include "bme280.h"
+#include "lvgl.h"
 
-static const char *TAG = "APP";
+static const char *TAG = "clock";
 
-/* ===================== Налаштування I2C та пристроїв ===================== */
+/* ---------- Конфігурація ---------- */
 #define I2C_PORT        I2C_NUM_0
 #define PIN_SDA         GPIO_NUM_6
 #define PIN_SCL         GPIO_NUM_7
@@ -26,94 +26,169 @@ static const char *TAG = "APP";
 #define OLED_W          128
 #define OLED_H          64
 
-#define BME_ADDR_LOW    0x76            /* SDO -> GND */
-#define BME_ADDR_HIGH   0x77            /* SDO -> VDD */
-#define I2C_TIMEOUT_MS  100
+#define DS1307_ADDR     0x68
+#define DS1307_REG_SEC  0x00
 
-#define UPDATE_PERIOD_MS 1000           /* оновлення раз на секунду */
-#define DEG             "\xC2\xB0"      /* знак ° у UTF-8 */
-
+/* ---------- Глобальні дескриптори ---------- */
 static i2c_master_bus_handle_t s_bus;
-static i2c_master_dev_handle_t s_bme_i2c;
-static struct bme280_dev       s_bme;
-static bool                    s_bme_ok;
+static i2c_master_dev_handle_t s_rtc;
+/* Мітки екрана в стилі Casio */
+static lv_obj_t *s_lbl_wday;            /* день тижня (зліва зверху)          */
+static lv_obj_t *s_lbl_date;            /* дата (справа зверху)               */
+static lv_obj_t *s_lbl_hm[2];           /* ГГ:ХХ — дві копії зі зсувом 1 px = жирний */
+static lv_obj_t *s_lbl_sec;             /* секунди (дрібно, справа знизу)     */
 
-/* Мітки LVGL: 0 — попередній вивід, далі T, RH, P */
-static lv_obj_t *s_lbl_prev, *s_lbl_t, *s_lbl_rh, *s_lbl_p;
+/* ---------- BCD ---------- */
+static inline uint8_t bcd2bin(uint8_t v) { return (v >> 4) * 10 + (v & 0x0F); }
+static inline uint8_t bin2bcd(uint8_t v) { return ((v / 10) << 4) | (v % 10); }
 
-/* ====================== Callback-и для драйвера Bosch ==================== */
-/* Читання len байтів, починаючи з регістра reg_addr */
-static BME280_INTF_RET_TYPE bme_i2c_read(uint8_t reg_addr, uint8_t *reg_data,
-                                         uint32_t len, void *intf_ptr)
+/* ====================================================================
+ *  I2C шина
+ * ==================================================================== */
+static void i2c_bus_init(void)
 {
-    i2c_master_dev_handle_t dev = (i2c_master_dev_handle_t)intf_ptr;
-    esp_err_t err = i2c_master_transmit_receive(dev, &reg_addr, 1, reg_data, len,
-                                                I2C_TIMEOUT_MS);
-    return (err == ESP_OK) ? BME280_INTF_RET_SUCCESS : -1;
-}
-
-/* Запис: адреса регістра + дані одним I2C-пакетом */
-static BME280_INTF_RET_TYPE bme_i2c_write(uint8_t reg_addr, const uint8_t *reg_data,
-                                          uint32_t len, void *intf_ptr)
-{
-    i2c_master_dev_handle_t dev = (i2c_master_dev_handle_t)intf_ptr;
-    uint8_t buf[32];
-    if (len > sizeof(buf) - 1) return -1;
-    buf[0] = reg_addr;
-    memcpy(&buf[1], reg_data, len);
-    esp_err_t err = i2c_master_transmit(dev, buf, len + 1, I2C_TIMEOUT_MS);
-    return (err == ESP_OK) ? BME280_INTF_RET_SUCCESS : -1;
-}
-
-/* Затримка потрібна драйверу лише під час ініціалізації (кілька мс) */
-static void bme_delay_us(uint32_t period, void *intf_ptr)
-{
-    (void)intf_ptr;
-    esp_rom_delay_us(period);
-}
-
-/* ============================== Ініціалізація ============================ */
-/* Ініціалізація шини I2C, дисплея (esp_lcd) та LVGL */
-static esp_err_t display_init(void)
-{
-    i2c_master_bus_config_t bus_cfg = {
+    i2c_master_bus_config_t cfg = {
         .i2c_port = I2C_PORT,
         .sda_io_num = PIN_SDA,
         .scl_io_num = PIN_SCL,
         .clk_source = I2C_CLK_SRC_DEFAULT,
         .glitch_ignore_cnt = 7,
-        .flags.enable_internal_pullup = true,           /* внутрішні підтяжки */
+        .flags.enable_internal_pullup = true,
     };
-    ESP_RETURN_ON_ERROR(i2c_new_master_bus(&bus_cfg, &s_bus), TAG, "bus");
+    ESP_ERROR_CHECK(i2c_new_master_bus(&cfg, &s_bus));
+}
 
-    /* Канал вводу/виводу esp_lcd поверх I2C */
+/* ====================================================================
+ *  DS1307
+ * ==================================================================== */
+static esp_err_t rtc_write_time(const struct tm *t)
+{
+    uint8_t buf[8] = {
+        DS1307_REG_SEC,
+        bin2bcd(t->tm_sec) & 0x7F,              /* CH = 0 -> годинник іде */
+        bin2bcd(t->tm_min),
+        bin2bcd(t->tm_hour),                    /* 24-годинний режим */
+        bin2bcd(t->tm_wday + 1),                /* 1..7 */
+        bin2bcd(t->tm_mday),
+        bin2bcd(t->tm_mon + 1),
+        bin2bcd(t->tm_year - 100),              /* 2000..2099 */
+    };
+    return i2c_master_transmit(s_rtc, buf, sizeof(buf), 100);
+}
+
+/* Зчитування часу. Повертає ESP_ERR_INVALID_STATE, якщо годинник зупинений (CH=1) */
+static esp_err_t rtc_read_time(struct tm *t)
+{
+    uint8_t reg = DS1307_REG_SEC;
+    uint8_t d[7];
+
+    esp_err_t err = i2c_master_transmit(s_rtc, &reg, 1, 200);
+    if (err != ESP_OK) return err;
+
+    err = i2c_master_receive(s_rtc, d, sizeof(d), 200);
+    if (err != ESP_OK) return err;
+
+    if (d[0] & 0x80) return ESP_ERR_INVALID_STATE;
+
+    memset(t, 0, sizeof(*t));
+    t->tm_sec  = bcd2bin(d[0] & 0x7F);
+    t->tm_min  = bcd2bin(d[1] & 0x7F);
+    t->tm_hour = bcd2bin(d[2] & 0x3F);
+    t->tm_mday = bcd2bin(d[4] & 0x3F);
+    t->tm_mon  = bcd2bin(d[5] & 0x1F) - 1;
+    t->tm_year = bcd2bin(d[6]) + 100;
+
+    /* День тижня обчислюємо самі (регістр DS1307 може бути невірним) */
+    struct tm tmp = *t;
+    tmp.tm_isdst = -1;
+    mktime(&tmp);
+    t->tm_wday = tmp.tm_wday;
+    t->tm_yday = tmp.tm_yday;
+    return ESP_OK;
+}
+
+/* Встановлення часу компіляції (використовується, якщо годинник зупинений) */
+static void rtc_set_from_build_time(void)
+{
+    static const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    char mon[4] = {0};
+    int d, y, hh, mm, ss;
+    sscanf(__DATE__, "%3s %d %d", mon, &d, &y);
+    sscanf(__TIME__, "%d:%d:%d", &hh, &mm, &ss);
+
+    struct tm t = {
+        .tm_sec = ss, .tm_min = mm, .tm_hour = hh,
+        .tm_mday = d, .tm_mon = (strstr(months, mon) - months) / 3,
+        .tm_year = y - 1900, .tm_isdst = -1,
+    };
+    mktime(&t);                                  /* заповнює tm_wday */
+    ESP_ERROR_CHECK(rtc_write_time(&t));
+    ESP_LOGW(TAG, "RTC був зупинений -> встановлено час збірки: %s %s", __DATE__, __TIME__);
+}
+
+static void rtc_init(void)
+{
+    i2c_device_config_t dev = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = DS1307_ADDR,
+        .scl_speed_hz = I2C_FREQ_HZ,
+    };
+    ESP_ERROR_CHECK(i2c_master_bus_add_device(s_bus, &dev, &s_rtc));
+
+    struct tm t;
+    esp_err_t err = rtc_read_time(&t);
+    if (err == ESP_ERR_INVALID_STATE) {
+        rtc_set_from_build_time();
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "DS1307 не відповідає: %s", esp_err_to_name(err));
+    }
+}
+
+/* ====================================================================
+ *  Дисплей SSD1306 (esp_lcd + LVGL)
+ * ==================================================================== */
+#define HM_WIDTH        100             /* ширина поля ГГ:ХХ, px */
+
+/* Біла мітка заданого шрифту з початковим текстом */
+static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, const char *text)
+{
+    lv_obj_t *lbl = lv_label_create(parent);
+    lv_obj_set_style_text_font(lbl, font, 0);
+    lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
+    lv_label_set_text(lbl, text);
+    return lbl;
+}
+
+static void display_init(void)
+{
+    /* 1. Панель I2C IO */
     esp_lcd_panel_io_handle_t io = NULL;
     esp_lcd_panel_io_i2c_config_t io_cfg = {
         .dev_addr = OLED_ADDR,
         .scl_speed_hz = I2C_FREQ_HZ,
-        .control_phase_bytes = 1,       /* керуючий байт 0x00 / 0x40 */
-        .dc_bit_offset = 6,             /* біт D/C у керуючому байті SSD1306 */
+        .control_phase_bytes = 1,
+        .dc_bit_offset = 6,
         .lcd_cmd_bits = 8,
         .lcd_param_bits = 8,
     };
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(s_bus, &io_cfg, &io), TAG, "panel io");
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(s_bus, &io_cfg, &io));
 
-    /* Драйвер контролера SSD1306 (штатний компонент esp_lcd) */
+    /* 2. Драйвер SSD1306 */
     esp_lcd_panel_handle_t panel = NULL;
     esp_lcd_panel_ssd1306_config_t ssd_cfg = { .height = OLED_H };
     esp_lcd_panel_dev_config_t panel_cfg = {
         .bits_per_pixel = 1,
-        .reset_gpio_num = -1,           /* апаратного RESET немає */
+        .reset_gpio_num = GPIO_NUM_NC,
         .vendor_config = &ssd_cfg,
     };
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_ssd1306(io, &panel_cfg, &panel), TAG, "ssd1306");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "reset");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "init");
-    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "on");
+    ESP_ERROR_CHECK(esp_lcd_new_panel_ssd1306(io, &panel_cfg, &panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
+    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
 
-    /* LVGL: окрема задача, монохромний дисплей */
+    /* 3. LVGL */
     const lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "lvgl init");
+    ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));
 
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io,
@@ -125,112 +200,98 @@ static esp_err_t display_init(void)
         .monochrome = true,
         .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
     };
-      lv_disp_t *disp = lvgl_port_add_disp(&disp_cfg);
-    ESP_RETURN_ON_FALSE(disp, ESP_FAIL, TAG, "add disp");
+    lv_disp_t *disp = lvgl_port_add_disp(&disp_cfg);
+    ESP_ERROR_CHECK(disp ? ESP_OK : ESP_FAIL);
 
-    /* Створюємо 4 мітки (шрифт 14 px => рядок 16 px, разом 64 px) */
+    /* 4. Інтерфейс у стилі Casio:
+     *   ┌──────────────────────────┐
+     *   │ SUN            29.11.2026│  14 px, звичайний
+     *   │──────────────────────────│  розділювальна лінія
+     *   │   12:34               56 │  ГГ:ХХ 32 px жирний, секунди 14 px
+     *   └──────────────────────────┘
+     */
     lvgl_port_lock(0);
     lv_obj_t *scr = lv_disp_get_scr_act(disp);
-    lv_obj_t **lbls[4] = { &s_lbl_prev, &s_lbl_t, &s_lbl_rh, &s_lbl_p };
-    for (int i = 0; i < 4; i++) {
-        *lbls[i] = lv_label_create(scr);
-        lv_obj_set_style_text_font(*lbls[i], &lv_font_montserrat_14, 0);
-        lv_obj_align(*lbls[i], LV_ALIGN_TOP_LEFT, 0, i * 16);
-        lv_label_set_text(*lbls[i], "");
+    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+
+    s_lbl_wday = make_label(scr, &lv_font_montserrat_14, "---");
+    lv_obj_align(s_lbl_wday, LV_ALIGN_TOP_LEFT, 2, 0);
+
+    s_lbl_date = make_label(scr, &lv_font_montserrat_14, "--.--.----");
+    lv_obj_align(s_lbl_date, LV_ALIGN_TOP_RIGHT, -2, 0);
+
+    /* Горизонтальна лінія під верхнім рядком */
+    lv_obj_t *line = lv_obj_create(scr);
+    lv_obj_remove_style_all(line);
+    lv_obj_set_size(line, OLED_W, 1);
+    lv_obj_set_style_bg_color(line, lv_color_white(), 0);
+    lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
+    lv_obj_align(line, LV_ALIGN_TOP_LEFT, 0, 17);
+
+    /* Жирні години:хвилини. Цифри Montserrat різної ширини, тому мітка
+     * фіксованої ширини з вирівнюванням праворуч — текст не «стрибає» */
+    for (int i = 0; i < 2; i++) {
+        s_lbl_hm[i] = make_label(scr, &lv_font_montserrat_32, "--:--");
+        lv_obj_set_width(s_lbl_hm[i], HM_WIDTH);
+        lv_obj_set_style_text_align(s_lbl_hm[i], LV_TEXT_ALIGN_RIGHT, 0);
+        lv_obj_align(s_lbl_hm[i], LV_ALIGN_BOTTOM_LEFT, i, 0);   /* друга копія +1 px */
     }
+
+    /* Секунди дрібно, по нижній лінії цифр */
+    s_lbl_sec = make_label(scr, &lv_font_montserrat_14, "--");
+    lv_obj_align(s_lbl_sec, LV_ALIGN_BOTTOM_RIGHT, -4, -3);
     lvgl_port_unlock();
-    return ESP_OK;
 }
 
-/* Ініціалізація BME280 через офіційний драйвер Bosch */
-static esp_err_t bme_init(void)
+static void display_update(const struct tm *t)
 {
-    /* Автовизначення адреси: 0x76 або 0x77 */
-    uint8_t addr = BME_ADDR_LOW;
-    if (i2c_master_probe(s_bus, BME_ADDR_LOW, 50) != ESP_OK) {
-        addr = BME_ADDR_HIGH;
+    static const char *wdays[7] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+    char hm_str[8], sec_str[4], date_str[16];
+    strftime(hm_str,   sizeof(hm_str),   "%H:%M",    t);   /* 15:33      */
+    strftime(sec_str,  sizeof(sec_str),  "%S",       t);   /* 59         */
+    strftime(date_str, sizeof(date_str), "%d.%m.%Y", t);   /* 14.02.2026 */
+
+    if (lvgl_port_lock(100)) {
+        lv_label_set_text(s_lbl_wday, wdays[t->tm_wday]);
+        lv_label_set_text(s_lbl_date, date_str);
+        lv_label_set_text(s_lbl_hm[0], hm_str);
+        lv_label_set_text(s_lbl_hm[1], hm_str);
+        lv_label_set_text(s_lbl_sec, sec_str);
+        lvgl_port_unlock();
     }
-    ESP_LOGI(TAG, "BME280 адреса: 0x%02X", addr);
-
-    i2c_device_config_t cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = addr,
-        .scl_speed_hz = I2C_FREQ_HZ,
-    };
-    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_bus, &cfg, &s_bme_i2c), TAG, "bme dev");
-
-    /* Підключаємо callback-и до драйвера Bosch */
-    s_bme.intf     = BME280_I2C_INTF;
-    s_bme.read     = bme_i2c_read;
-    s_bme.write    = bme_i2c_write;
-    s_bme.delay_us = bme_delay_us;
-    s_bme.intf_ptr = s_bme_i2c;
-
-    if (bme280_init(&s_bme) != BME280_OK) {
-        ESP_LOGE(TAG, "bme280_init: помилка (перевірте адресу/підключення)");
-        return ESP_FAIL;
-    }
-
-    /* Oversampling x1, нормальний режим, standby 0.5 мс, фільтр вимкнено */
-    struct bme280_settings st;
-    bme280_get_sensor_settings(&st, &s_bme);
-    st.osr_h = BME280_OVERSAMPLING_1X;
-    st.osr_p = BME280_OVERSAMPLING_1X;
-    st.osr_t = BME280_OVERSAMPLING_1X;
-    st.filter = BME280_FILTER_COEFF_OFF;
-    st.standby_time = BME280_STANDBY_TIME_0_5_MS;
-    if (bme280_set_sensor_settings(BME280_SEL_ALL_SETTINGS, &st, &s_bme) != BME280_OK ||
-        bme280_set_sensor_mode(BME280_POWERMODE_NORMAL, &s_bme) != BME280_OK) {
-        return ESP_FAIL;
-    }
-    return ESP_OK;
 }
 
-/* ================== Періодичне оновлення (таймер LVGL, 1 с) ============== */
-/* Викликається з задачі LVGL; mutex уже взято, delay() не потрібен */
-static void update_cb(lv_timer_t *timer)
+static void i2c_scan(void)
 {
-    (void)timer;
-    char l_prev[24], l_t[24], l_rh[24], l_p[24];
-
-    /* Місце для попереднього ДЗ (наприклад, час із DS1307). Поки що — uptime */
-    snprintf(l_prev, sizeof(l_prev), "Uptime: %lus",
-             (unsigned long)(esp_timer_get_time() / 1000000));
-
-    struct bme280_data d;
-    if (s_bme_ok && bme280_get_sensor_data(BME280_ALL, &d, &s_bme) == BME280_OK) {
-        /* Драйвер повертає °C, %RH та Па (double); тиск переводимо в hPa */
-        snprintf(l_t,  sizeof(l_t),  "T: %.1f" DEG "C", d.temperature);
-        snprintf(l_rh, sizeof(l_rh), "RH: %.0f%%", d.humidity);
-        snprintf(l_p,  sizeof(l_p),  "P: %.0f hPa", d.pressure / 100.0);
-    } else {
-        snprintf(l_t,  sizeof(l_t),  "T: Err");
-        snprintf(l_rh, sizeof(l_rh), "RH: Err");
-        snprintf(l_p,  sizeof(l_p),  "P: Err");
+    for (uint8_t a = 0x08; a < 0x78; a++) {
+        if (i2c_master_probe(s_bus, a, 50) == ESP_OK) {
+            ESP_LOGI(TAG, "Знайдено пристрій: 0x%02X", a);
+        }
     }
-
-    lv_label_set_text(s_lbl_prev, l_prev);
-    lv_label_set_text(s_lbl_t,    l_t);
-    lv_label_set_text(s_lbl_rh,   l_rh);
-    lv_label_set_text(s_lbl_p,    l_p);
-
-    /* Дублюємо значення з екрана в лог */
-    ESP_LOGI(TAG, "%s | %s | %s", l_t, l_rh, l_p);
 }
 
-/* ================================ main =================================== */
+/* ====================================================================
+ *  main
+ * ==================================================================== */
 void app_main(void)
 {
-    ESP_ERROR_CHECK(display_init());
+    i2c_bus_init();
+    i2c_scan();
+    rtc_init();
+    display_init();
 
-    s_bme_ok = (bme_init() == ESP_OK);
-    if (!s_bme_ok) {
-        ESP_LOGE(TAG, "BME280 недоступний, на екрані буде Err");
+    struct tm now, last = { .tm_sec = -1 };
+    while (1) {
+        esp_err_t err = rtc_read_time(&now);
+        if (err == ESP_OK) {
+            if (now.tm_sec != last.tm_sec) {     /* оновлюємо рівно при зміні секунди */
+                display_update(&now);
+                last = now;
+            }
+        } else {
+            ESP_LOGE(TAG, "Помилка читання RTC: %s", esp_err_to_name(err));
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));          /* опитування 5 разів/с -> ≥1 оновлення/с */
     }
-
-    /* Таймер LVGL замість delay(): перший виклик одразу, далі раз на секунду */
-    lvgl_port_lock(0);
-    lv_timer_t *t = lv_timer_create(update_cb, UPDATE_PERIOD_MS, NULL);
-    lv_timer_ready(t);
-    lvgl_port_unlock();
 }
